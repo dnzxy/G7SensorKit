@@ -175,6 +175,8 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
 
     /// Used to detect connections that do not authenticate, signalling possible sensor switchover
     private var pendingAuth: Bool = false
+    /// The sensor answers on control only within an authenticated session.
+    private var controlResponseOnCurrentLink = false
     /// The last fresh pairing ended without the sensor confirming its Bluetooth bond.
     private var lastPairingBondUnconfirmed = false
 
@@ -340,6 +342,16 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
         beginSession(peripheralManager)
     }
 
+    /// Another controller moved to a different sensor (or code): the watch's counterpart of a pairing,
+    /// on this session and its central. A second session would build a second central, and only one
+    /// per app may claim the restore identifier: on the watch the second gets `.unsupported` for good.
+    func switchSensor(credentials: G7SensorCredentials) {
+        bluetoothManager.disconnect()
+        bluetoothManager.forgetPeripheral()
+        reconfigure(mode: .direct, credentials: credentials)
+        bluetoothManager.scanForPeripheral()
+    }
+
     public func scanForNewSensor() {
         // The pairing code and key belong to the sensor being replaced, not to
         // whatever comes next. Keeping them would make every candidate fail
@@ -375,10 +387,6 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
         // identifier left the rescan after the next disconnect with nothing
         // to retrieve and, with the peripheral still active, nothing to scan for.
         bluetoothManager.scanForPeripheral()
-    }
-
-    func recheckAcquisition() {
-        bluetoothManager.recheckAcquisition()
     }
 
     public func stopScanning() {
@@ -724,21 +732,31 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
         // Ours by identifier once paired, even before the first reading has
         // supplied a sensor ID; otherwise the hand-off connection's events
         // went unlogged and its disconnect left the pending flags set.
-        if isOurSensor(peripheralManager) {
+        let ours = isOurSensor(peripheralManager)
+        if ours {
             shouldStopScanning = true
-            peripheralManager.peripheral.readRSSI()
             let name = credentials.sensorID ?? peripheralManager.peripheral.name ?? "sensor"
             delegateQueue.async {
                 self.delegate?.sensorDidConnect(self, name: name)
             }
         }
 
+        // readRSSI waits on bluetoothd, so it goes after the time-critical setup.
         switch mode {
         case .direct:
             authenticate(peripheralManager)
+            if ours {
+                peripheralManager.peripheral.readRSSI()
+            }
 
         case .eavesdropping:
             peripheralManager.perform { (peripheral) in
+                // Control first: the reading arrives there about half a second after the link comes up.
+                // Not on a sensor we're only identifying: unbonded, it answers with insufficient
+                // authentication and iOS starts a pairing that fails and drops the link.
+                if ours {
+                    self.listenToControlBeforeAuthentication(peripheral)
+                }
                 // .default so this survives into a sysdiagnose: info and debug are
                 // memory-only and are not written to the log archive, which makes the
                 // auth handshake invisible in field diagnostics.
@@ -751,9 +769,17 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
                         self.delegate?.sensor(self, didError: error)
                     }
                 }
+                if ours {
+                    peripheralManager.peripheral.readRSSI()
+                }
             }
         }
         return shouldStopScanning
+    }
+
+    // Control first: the reading arrives there about half a second after the link comes up.
+    func bluetoothManagerEarlySubscriptions(_ manager: G7BluetoothManager) -> [CGMServiceCharacteristicUUID] {
+        mode == .eavesdropping ? [.control, .authentication] : []
     }
 
     func bluetoothManager(_ manager: G7BluetoothManager, readyingFailed peripheralManager: G7PeripheralManager, with error: Error) {
@@ -777,12 +803,13 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
             // In direct mode we authenticate ourselves and the sensor drops the
             // link at the end of every reading cycle, so this would fire
             // constantly; session end is read from the algorithm state instead.
-            if mode == .eavesdropping, pendingAuth, wasRemoteDisconnect {
+            if mode == .eavesdropping, pendingAuth, wasRemoteDisconnect, !controlResponseOnCurrentLink {
                 suspectedEndOfSession = true // Normal disconnect without auth is likely that G7 app stopped this session
             } else {
                 suspectedEndOfSession = false
             }
             pendingAuth = false
+            controlResponseOnCurrentLink = false
             backfillRequestPending = false
 
             delegateQueue.async {
@@ -834,7 +861,7 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
             return .makeActive
         } else if credentials.sensorID == nil {
             logToDevice("Connecting to \(name) to identify it", type: .connection)
-            return .connect
+            return .identify
         }
 
         log.info("Not connecting to peripheral: %{public}@", name)
@@ -883,6 +910,7 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
     func bluetoothManager(_ manager: G7BluetoothManager, peripheralManager: G7PeripheralManager, didReceiveControlResponse response: Data) {
 
         guard response.count > 0 else { return }
+        controlResponseOnCurrentLink = true
 
         log.default("Received control response: %{public}@", response.hexadecimalString)
         delegateQueue.async {
@@ -892,6 +920,13 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
         switch G7Opcode(rawValue: response[0]) {
         case .glucoseTx?:
             if let glucoseMessage = G7GlucoseMessage(data: response) {
+                if pendingAuth {
+                    log.default("Received glucose before observing authentication")
+                    delegateQueue.async {
+                        self.delegate?.sensor(self, logComms: "glucose received before authentication was observed")
+                    }
+                }
+                pendingAuth = false
                 handleGlucoseMessage(message: glucoseMessage, peripheralManager: peripheralManager)
             } else {
                 delegateQueue.async {
@@ -1009,6 +1044,9 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
             log.default("Observed authenticated session. enabling notifications for control characteristic.")
             pendingAuth = false
             peripheralManager.perform { (peripheral) in
+                guard !peripheral.isNotifying(.control) else {
+                    return
+                }
                 do {
                     try peripheral.listenToCharacteristic(.control)
                 } catch let error {
@@ -1020,6 +1058,20 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
             }
         } else {
             log.default("Ignoring authentication response: %{public}@", response.hexadecimalString)
+        }
+    }
+
+    // The other app may finish authenticating before we subscribe, so the
+    // authenticated notification can't be relied on to start listening.
+    private func listenToControlBeforeAuthentication(_ peripheral: G7PeripheralManager) {
+        guard !peripheral.isNotifying(.control) else {
+            return
+        }
+        log.default("Enabling notifications for control characteristic without observed authentication")
+        do {
+            try peripheral.listenToCharacteristic(.control)
+        } catch let error {
+            log.default("Error enabling control notifications before authentication: %{public}@", String(describing: error))
         }
     }
 

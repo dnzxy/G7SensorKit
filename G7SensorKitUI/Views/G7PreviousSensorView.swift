@@ -32,81 +32,46 @@ struct G7PreviousSensorView: View {
 
     var body: some View {
         List {
-            if let failureMessage = record.failureMessage {
-                Section {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(guidanceColors.critical)
-                            .font(.title3)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(LocalizedString("Sensor Failed", comment: "Title of the failure notice on the previous sensor page"))
-                                .font(.headline)
-                            Text(failureMessage)
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                            if let failedAt = record.failedAt {
-                                Text(dateFormatter.string(from: failedAt))
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-
             Section(header: Text(LocalizedString("Sensor", comment: "Section header for sensor details"))) {
-                LabeledValueView(
-                    label: LocalizedString("Model", comment: "Row label for the sensor model"),
-                    value: record.model?.displayName(sessionLength: record.sessionLength) ?? record.sensorID
+                G7SensorIdentityRows(
+                    model: record.model?.displayName(sessionLength: record.sessionLength) ?? record.sensorID,
+                    name: record.sensorID,
+                    serialNumber: record.serialNumber,
+                    pairingCode: record.pairingCode
                 )
-                LabeledValueView(
-                    label: LocalizedString("Name", comment: "title for g7 settings row showing BLE Name"),
-                    value: record.sensorID
-                )
-                if let serialNumber = record.serialNumber {
-                    LabeledValueView(
-                        label: LocalizedString("Serial Number", comment: "title for g7 settings row showing the sensor serial number"),
-                        value: serialNumber
-                    )
-                }
-                if let pairingCode = record.pairingCode {
-                    LabeledValueView(
-                        label: LocalizedString("Pairing Code", comment: "Row label for the sensor's pairing code"),
-                        value: pairingCode
-                    )
-                }
-                if let firmwareVersion = record.firmwareVersion {
-                    LabeledValueView(
-                        label: LocalizedString("Firmware", comment: "title for g7 settings row showing the sensor firmware version"),
-                        value: firmwareVersion
-                    )
-                }
-                if let sessionLength = record.sessionLength {
-                    LabeledValueView(
-                        label: LocalizedString("Session Length", comment: "Row label for the sensor's session length"),
-                        value: durationFormatter.string(from: sessionLength) ?? ""
-                    )
-                }
             }
 
             Section(header: Text(LocalizedString("Session", comment: "Section header for the previous sensor's session dates"))) {
-                if let pairedAt = record.pairedAt {
-                    LabeledValueView(
-                        label: LocalizedString("Paired", comment: "Row label for when the sensor was paired"),
-                        value: dateFormatter.string(from: pairedAt)
-                    )
-                }
                 if let activatedAt = record.activatedAt {
                     LabeledValueView(
                         label: LocalizedString("Sensor Start", comment: "title for g7 settings row showing sensor start time"),
                         value: dateFormatter.string(from: activatedAt)
                     )
                 }
-                LabeledValueView(
-                    label: endLabel,
-                    value: dateFormatter.string(from: record.endedAt)
-                )
+                if let pairedAt = record.pairedAt {
+                    LabeledValueView(
+                        label: LocalizedString("Paired", comment: "Row label for when the sensor was paired"),
+                        value: dateFormatter.string(from: pairedAt)
+                    )
+                }
+                // When the failure was first seen; the state name itself stays in the issue report.
+                if showsFailureRow, let failedAt = record.failedAt {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(guidanceColors.critical)
+                        Text(failureLabel)
+                        Spacer()
+                        Text(dateFormatter.string(from: failedAt))
+                            .foregroundColor(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                if !showsFailureRow || record.endReason != .failed {
+                    LabeledValueView(
+                        label: endLabel,
+                        value: dateFormatter.string(from: record.endedAt)
+                    )
+                }
                 if let activatedAt = record.activatedAt {
                     LabeledValueView(
                         label: LocalizedString("Worn For", comment: "Row label for how long the previous sensor was in use"),
@@ -117,6 +82,17 @@ struct G7PreviousSensorView: View {
         }
         .insetGroupedListStyle()
         .navigationBarTitle(Text(LocalizedString("Previous Sensor", comment: "Navigation title of the previous sensor page")), displayMode: .inline)
+    }
+
+    private var showsFailureRow: Bool {
+        record.failureMessage != nil && record.failedAt != nil
+    }
+
+    private var failureLabel: String {
+        if record.failureMessage == String(describing: AlgorithmState.State.transmitterFailed) {
+            return LocalizedString("Transmitter Failed", comment: "Row label for when the previous sensor's transmitter was first seen to have failed")
+        }
+        return LocalizedString("Sensor Failed", comment: "Row label for when the previous sensor was first seen to have failed")
     }
 
     private var endLabel: String {
