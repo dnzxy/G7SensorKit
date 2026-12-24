@@ -258,18 +258,34 @@ class G7LifecycleAlertManagerTests: XCTestCase {
         state.sensorID = "DXCM99"
         state.activatedAt = Date(timeIntervalSinceNow: -3600)
         let manager = makeManager(state: state)
-        let encryption = NSError(domain: CBErrorDomain, code: CBError.Code.encryptionTimedOut.rawValue)
+        let removed = NSError(domain: CBErrorDomain, code: CBError.Code.peerRemovedPairingInformation.rawValue)
 
-        manager.sensor(manager.sensor, didError: encryption)
-        manager.sensor(manager.sensor, didError: encryption)
+        manager.sensor(manager.sensor, didError: removed)
+        manager.sensor(manager.sensor, didError: removed)
         manager.sensor(manager.sensor, didError: NSError(domain: CBErrorDomain, code: CBError.Code.connectionTimeout.rawValue))
         settle()
         XCTAssertEqual(recorder.issued.filter { $0.identifier.alertIdentifier == G7LifecycleAlert.bluetoothBondStale.rawValue }.count, 1)
-        XCTAssertFalse(G7CGMManager.isStaleBond(NSError(domain: CBErrorDomain, code: CBError.Code.connectionTimeout.rawValue)))
 
         manager.sensor(manager.sensor, didRead: okReading)
         settle()
         XCTAssertTrue(recorder.retracted.contains { $0.alertIdentifier == G7LifecycleAlert.bluetoothBondStale.rawValue })
+    }
+
+    func testAnEncryptionTimeoutCountsAsAStaleBondOnlyOnceItGoesOn() {
+        let manager = makeManager(state: G7CGMManagerState())
+        let timeout = NSError(domain: CBErrorDomain, code: CBError.Code.encryptionTimedOut.rawValue)
+        manager.sensor(manager.sensor, didError: timeout)
+        manager.sensor(manager.sensor, didError: timeout)
+        settle()
+        XCTAssertFalse(recorder.issued.contains { $0.identifier.alertIdentifier == G7LifecycleAlert.bluetoothBondStale.rawValue })
+
+        let first = Date()
+        func stale(_ error: Error, after seconds: TimeInterval) -> Bool {
+            G7CGMManager.isStaleBond(error, firstEncryptionTimeout: first, now: first.addingTimeInterval(seconds))
+        }
+        XCTAssertFalse(stale(timeout, after: 5 * 60))
+        XCTAssertTrue(stale(timeout, after: 10 * 60))
+        XCTAssertFalse(stale(NSError(domain: CBErrorDomain, code: CBError.Code.connectionTimeout.rawValue), after: 3600))
     }
 
     func testPairingIsAllowedUnlessTheHostSaysOtherwise() {

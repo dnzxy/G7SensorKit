@@ -81,6 +81,8 @@ public class G7CGMManager: CGMManager {
     /// The unfinished-pairing alert is up; retracted at the next reading.
     private var pairingUnfinishedAlertPending = false
     private var staleBondAlertPending = false
+    /// The first encryption timeout since the last reading.
+    private var firstEncryptionTimeout: Date?
 
     /// Off: a connection without a key doesn't start pairing. On by default; a watch app turns it on only
     /// while it is in front, so the system's pairing request can show.
@@ -89,14 +91,23 @@ public class G7CGMManager: CGMManager {
         set { sensor.pairingAllowed = newValue }
     }
 
-    /// The link failed to encrypt before any of our traffic: the system's bond for the sensor is stale.
-    /// Only forgetting the sensor in Settings › Bluetooth clears it.
-    static func isStaleBond(_ error: Error) -> Bool {
+    /// A weak link also times out while encrypting, and the next connection works: only timeouts that go on this
+    /// long without a reading count as a stale bond.
+    static let staleBondAfter: TimeInterval = 10 * 60
+
+    /// The system's bond for the sensor is stale: only forgetting the sensor in Settings › Bluetooth clears it.
+    /// The sensor saying it removed the pairing is certain; an encryption timeout only once it keeps happening.
+    static func isStaleBond(_ error: Error, firstEncryptionTimeout: Date?, now: Date) -> Bool {
         let error = error as NSError
-        return error.domain == CBErrorDomain && (
-            error.code == CBError.Code.encryptionTimedOut.rawValue ||
-                error.code == CBError.Code.peerRemovedPairingInformation.rawValue
-        )
+        guard error.domain == CBErrorDomain else { return false }
+        switch error.code {
+        case CBError.Code.peerRemovedPairingInformation.rawValue:
+            return true
+        case CBError.Code.encryptionTimedOut.rawValue:
+            return firstEncryptionTimeout.map { now.timeIntervalSince($0) >= staleBondAfter } ?? false
+        default:
+            return false
+        }
     }
 
     /// Sends readings to Dexcom Share while an account is signed in.
@@ -1496,7 +1507,11 @@ extension G7CGMManager: G7SensorDelegate {
                 issueLifecycleAlert(.connectionRefused)
             }
         }
-        if Self.isStaleBond(error), !staleBondAlertPending {
+        let now = Date()
+        if (error as? CBError)?.code == .encryptionTimedOut, firstEncryptionTimeout == nil {
+            firstEncryptionTimeout = now
+        }
+        if Self.isStaleBond(error, firstEncryptionTimeout: firstEncryptionTimeout, now: now), !staleBondAlertPending {
             staleBondAlertPending = true
             issueLifecycleAlert(.bluetoothBondStale)
         }
@@ -1511,6 +1526,7 @@ extension G7CGMManager: G7SensorDelegate {
             }
             retractLifecycleAlert(.connectionRefused)
         }
+        firstEncryptionTimeout = nil
         if staleBondAlertPending {
             staleBondAlertPending = false
             retractLifecycleAlert(.bluetoothBondStale)
